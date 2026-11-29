@@ -1,37 +1,36 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.0.7 托管层触摸版)
+//  小组件动画恢复 — Tweak.x   (v1.0.9 转场检测修正版)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
-//  v1.0.6 日志决定性证据：
-//  - 动画期间用户点 widget，SBIconView 的 _handleTap/iconTapped/launch 一个都不走
-//    → 点击在 widget 自定义图标视图（托管层）就被吃掉了，没到 SBIconView 手势。
-//  - v1.0.4 日志 427-429 行显示真实时序：
-//        [WIDGET] stack cancelTouchesForCurrentEventInHostedContent
-//        [WIDGET] host  cancelTouchesForCurrentEventInHostedContent
-//        [STATE]  setCustomHitDisabled YES
-//    → 系统在动画开始时通过 cancelTouches 取消托管内容的触摸，这是拦截的根源。
+//  v1.0.8 不生效根因（已从真实 SpringBoard 头文件确认）：
+//  1. v1.0.6 的诊断用 [SBHIconManager sharedInstance] 拿单例，但 SBHIconManager
+//     根本没有这个方法 → 返回 nil → isTransitioning 永远 NO
+//     → 日志里 trans=0 全是假数据，方向被带偏到托管层触摸
+//  2. v1.0.7/v1.0.8 的 warAnimating 绑在 customIconImageViewHitTestingDisabled 上，
+//     该属性只在 widget 堆叠滚动时变化，与"上滑回桌面转场"无关
+//     → 拦截代码在真正点击那一下从未触发 → 开关开/关完全没区别
 //
-//  本版方案（Logos，arm64e 安全；绝不用 method_exchangeImplementations）：
-//  - 只在"动画期间"（customIconImageViewHitTestingDisabled 被系统设为 YES 时）
-//    拦住 CHUISAvocadoHostViewController / SBHWidgetStackViewController 的
-//    cancelTouchesForCurrentEventInHostedContent，让 widget 触摸不被取消，
-//    从而能继续传给 SBIconView 手势 → 触发启动。
-//  - 非动画期间完全走系统原逻辑 → 不破坏 home 手势、widget 堆叠滚动。
-//  - 不碰 userInteractionEnabled（v1.0.1 黑屏元凶）。
-//  - 保留 SBIconView 门控强制 NO（v1.0.5 已验证安全）。
+//  本版修正：
+//  - 从 SBHIconManager 的实例方法里直接保存 self，不再找不存在的单例
+//  - 转场状态用真实实例读 isTransitioning / isTransitioningHomeScreenState
+//  - 直接强制系统的点击闸门 iconShouldAllowTap=YES / reasonToDisallowTapOnIconView=nil
+//    （两个方法均从真实头文件确认存在）
+//  - 保留已验证安全的 hitTest 门控强制 NO
+//  - 静默日志，万一仍不生效可一次定位真正断点
 //
 //  主开关关闭时完全走系统原逻辑。
 //
 
 #import <UIKit/UIKit.h>
+#import <objc/message.h>
 #include <stdio.h>
 #include <stdarg.h>
 
 static NSString *const kDomain = @"com.roxy.widgetanimrestore";
 static BOOL warEnabled = YES;
 
-// 动画期间标志：系统把 customIconImageViewHitTestingDisabled 设为 YES 时为 YES
-static BOOL warAnimating = NO;
+// 从 SBHIconManager 实例方法里保存的真实实例（不再用不存在的 sharedInstance）
+static id warIconManager = nil;
 
 static void WARReloadPrefs(void) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
@@ -61,16 +60,32 @@ static void WARLog(const char *fmt, ...) {
     fclose(f);
 }
 
-// ── SBIconView：驱动动画标志 + 保留已验证安全的门控修复 ───────
+static BOOL WARBool(id obj, SEL sel) {
+    if (!obj || ![obj respondsToSelector:sel]) return NO;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
+}
+
+static BOOL WARTransitioning(void) {
+    if (!warIconManager) return NO;
+    BOOL a = WARBool(warIconManager, NSSelectorFromString(@"isTransitioning"));
+    BOOL b = WARBool(warIconManager, NSSelectorFromString(@"isTransitioningHomeScreenState"));
+    return a || b;
+}
+
+static BOOL WARIsWidgetView(id view) {
+    if (!view) return NO;
+    SEL sel = NSSelectorFromString(@"customIconImageViewController");
+    if (![view respondsToSelector:sel]) return NO;
+    return ((id (*)(id, SEL))objc_msgSend)(view, sel) != nil;
+}
+
+// ── SBIconView：保留已验证安全的 hitTest 门控 ─────────────────
 %hook SBIconView
 
 - (void)setCustomIconImageViewHitTestingDisabled:(BOOL)disabled {
     if (warEnabled) {
-        warAnimating = disabled;   // YES = 动画进行中
-        if (disabled) WARLog("ANIM START (hit disabled=YES)");
-        %orig(NO);                 // 门控强制开，v1.0.5 已验证不黑屏
+        %orig(NO);
     } else {
-        warAnimating = NO;
         %orig(disabled);
     }
 }
@@ -80,32 +95,66 @@ static void WARLog(const char *fmt, ...) {
     return %orig;
 }
 
-- (void)_handleTap {
-    if (warEnabled) WARLog("TAP _handleTap anim=%d", warAnimating);
+%end
+
+// ── SBHIconManager：修正转场检测 + 强制打开点击闸门 ───────────
+%hook SBHIconManager
+
+- (void)iconTapped:(id)icon {
+    warIconManager = self;   // 保存真实实例，供全局转场检测使用
+    if (warEnabled) {
+        WARLog("TAP iconTapped widget=%d trans=%d home=%d expand=%d collapse=%d",
+               WARIsWidgetView(icon),
+               WARBool(self, NSSelectorFromString(@"isTransitioning")),
+               WARBool(self, NSSelectorFromString(@"isTransitioningHomeScreenState")),
+               WARBool(self, NSSelectorFromString(@"isPerformingExpandTransition")),
+               WARBool(self, NSSelectorFromString(@"isPerformingCancelledCollapseTransition")));
+    }
     %orig;
 }
 
-%end
+// 闸门 1：系统决定是否允许点击 icon。强制 YES，让转场期间也能点。
+- (BOOL)iconShouldAllowTap:(id)icon {
+    if (warEnabled) {
+        BOOL r = %orig;
+        WARLog("ALLOWTAP widget=%d orig=%d -> YES", WARIsWidgetView(icon), r);
+        return YES;
+    }
+    return %orig;
+}
 
-// ── 托管层：动画期间不取消 widget 触摸 ───────────────────────
-%hook SBHWidgetStackViewController
-
-- (id)cancelTouchesForCurrentEventInHostedContent {
-    if (warEnabled && warAnimating) {
-        WARLog("STACK cancelTouches SKIPPED (anim)");
+// 闸门 2：系统给出不允许点击的理由。强制 nil（=没有理由=允许）。
+- (id)reasonToDisallowTapOnIconView:(id)view {
+    if (warEnabled) {
+        id r = %orig;
+        WARLog("DISALLOW widget=%d orig=%s -> nil", WARIsWidgetView(view),
+               r ? [[r description] UTF8String] : "(nil)");
         return nil;
     }
     return %orig;
 }
 
+- (void)launchFromIconView:(id)view withActions:(id)actions {
+    if (warEnabled) WARLog("LAUNCH widget=%d trans=%d", WARIsWidgetView(view), WARTransitioning());
+    %orig;
+}
+
+- (void)iconModel:(id)m launchIcon:(id)i fromLocation:(id)l context:(id)c {
+    if (warEnabled) WARLog("DEEP launchIcon trans=%d", WARTransitioning());
+    %orig;
+}
+
+// widget 托管层直接请求启动的入口，也记录一下
+- (void)avocadoHostViewController:(id)vc requestsLaunchWithAction:(id)action {
+    if (warEnabled) WARLog("AVOCADO requestLaunch trans=%d", WARTransitioning());
+    %orig;
+}
+
 %end
 
+// ── 托管层：转场期间不取消 widget 触摸（用修正后的转场检测）───
 %hook CHUISAvocadoHostViewController
 
-// 方案 A（调研确认最低风险、恢复 _handleTap 链路的关键）：
-// 强制 widget 托管视图与宿主共享触摸，让原本交给 widget 扩展进程的触摸
-// 交回 SpringBoard。动画期间系统会把这个置 NO，这里强制 YES。
-// 调研确认：不影响 home 手势、不影响 widget 堆叠滚动、不影响编辑模式。
 - (void)setAvocadoViewShouldShareTouchesWithHost:(BOOL)enabled {
     if (warEnabled) {
         %orig(YES);
@@ -115,26 +164,11 @@ static void WARLog(const char *fmt, ...) {
 }
 
 - (id)cancelTouchesForCurrentEventInHostedContent {
-    if (warEnabled && warAnimating) {
-        WARLog("HOST cancelTouches SKIPPED (anim)");
+    if (warEnabled && WARTransitioning()) {
+        WARLog("HOST cancelTouches SKIPPED (trans)");
         return nil;
     }
     return %orig;
-}
-
-%end
-
-// ── 启动链诊断 ───────────────────────────────────────────────
-%hook SBHIconManager
-
-- (void)iconTapped:(id)icon {
-    if (warEnabled) WARLog("CHAIN iconTapped anim=%d", warAnimating);
-    %orig;
-}
-
-- (void)launchFromIconView:(id)view withActions:(id)actions {
-    if (warEnabled) WARLog("LAUNCH anim=%d", warAnimating);
-    %orig;
 }
 
 %end
@@ -147,7 +181,7 @@ static void WARLog(const char *fmt, ...) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.0.7 hosted-content touch ===");
+    WARLog("=== v1.0.9 fixed transition detection ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
