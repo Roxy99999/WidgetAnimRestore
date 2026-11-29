@@ -1,6 +1,6 @@
 Package: com.roxy.widgetanimrestore
 Name: 小组件动画恢复
-Version: 1.0.0
+Version: 1.0.1
 Architecture: iphoneos-arm64
 Description: 让桌面小组件像普通 App 图标一样可以随时连续开关，返回主屏幕转场期间也能立刻再次点击。适用于 iOS 15.4.1 / Dopamine rootless。
 Maintainer: Roxy

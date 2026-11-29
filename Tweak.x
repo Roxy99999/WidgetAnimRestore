@@ -1,13 +1,15 @@
 //
-//  小组件动画恢复 — Tweak.x
+//  小组件动画恢复 — Tweak.x   (v1.0.1)
 //  目标：iOS 15.4.1 / Dopamine (rootless)
 //  效果：从 App 上滑返回主屏幕的转场期间，桌面小组件也能立刻再次点击，
 //        表现和普通 App 图标一样可以随时开关。
 //
-//  原理：widget 比普通 App 图标多一层「自定义图标视图控制器」（custom
-//  icon image view controller）。转场期间 SpringBoard 会把这层 hitTest /
-//  交互关掉，导致 widget 点不动；普通图标没有这层所以不受影响。
-//  这里强制把 widget 那层的 hitTest 与交互始终打开，仅限 widget。
+//  v1.0.1 修复：
+//  - v1.0.0 用 SBWidgetIcon 类名判断是不是 widget，15.4.1 上该类名可能不同，
+//    导致所有 widget 专属 hook 被跳过 → 完全无效。
+//    改为用运行时特征：SBIconView 的 customIconImageViewController 只有 widget 才有。
+//  - 补上最关键的 tap 手势门控 gestureRecognizer:shouldReceiveTouch: /
+//    gestureRecognizerShouldBegin: 和 SBIconView 的 userInteractionEnabled。
 //
 
 #import <UIKit/UIKit.h>
@@ -28,17 +30,40 @@ static void WARReloadPrefs() {
     if (raw) CFRelease(raw);
 }
 
-// 判断一个 icon / iconView 是不是桌面小组件
-static BOOL WARIsWidget(id obj) {
-    if (!obj) return NO;
-    Class widgetIcon = objc_getClass("SBWidgetIcon");
-    if (widgetIcon && [obj isKindOfClass:widgetIcon]) return YES;
-    Class iconViewCls = objc_getClass("SBIconView");
-    if (iconViewCls && [obj isKindOfClass:iconViewCls]) {
-        id icon = [obj valueForKey:@"icon"];
-        if (widgetIcon && [icon isKindOfClass:widgetIcon]) return YES;
+// 可靠的 widget 判断：SBIconView 的 customIconImageViewController 只有 widget 才有。
+// 不依赖 SBWidgetIcon 这类在 15.4.1 可能改名的私有类名。
+static BOOL WARIsWidgetView(id view) {
+    if (!view) return NO;
+    SEL sel = NSSelectorFromString(@"customIconImageViewController");
+    if (![view respondsToSelector:sel]) return NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    id vc = [view performSelector:sel];
+#pragma clang diagnostic pop
+    return vc != nil;
+}
+
+// icon 模型层判断，仅作为 tap 决策层的兜底（多个可能类名都试一遍）
+static BOOL WARIsWidgetIcon(id icon) {
+    if (!icon) return NO;
+    static dispatch_once_t once;
+    static NSArray *names;
+    dispatch_once(&once, ^{
+        names = @[@"SBWidgetIcon", @"SBHWidgetIcon", @"SBWidgetStackIcon", @"SBTodayWidgetIcon"];
+    });
+    for (NSString *name in names) {
+        Class c = objc_getClass(name.UTF8String);
+        if (c && [icon isKindOfClass:c]) return YES;
     }
     return NO;
+}
+
+static BOOL WARFreeView(id view) {
+    if (!warEnabled) return NO;
+    if (WARIsWidgetView(view)) return YES;
+    id icon = nil;
+    @try { icon = [view valueForKey:@"icon"]; } @catch (__unused NSException *e) {}
+    return WARIsWidgetIcon(icon);
 }
 
 %ctor {
@@ -61,10 +86,6 @@ static BOOL WARIsWidget(id obj) {
 - (BOOL)isWidgetHitTestingDisabled {
     if (warEnabled) return NO;
     return %orig;
-}
-
-- (void)setWidgetHitTestingDisabled:(BOOL)disabled {
-    %orig(warEnabled ? NO : disabled);
 }
 
 - (BOOL)isUserInteractionEnabled {
@@ -92,35 +113,57 @@ static BOOL WARIsWidget(id obj) {
 
 %end
 
-// ---------- 3. SBIconView：只对 widget 打开自定义图标视图的 hitTest ----------
+// ---------- 3. SBIconView：widget 的交互与 tap 手势全程放行 ----------
 %hook SBIconView
 
+// 系统转场时会关掉整个 iconView 的交互，这里对 widget 强制开
+- (BOOL)isUserInteractionEnabled {
+    if (WARFreeView(self)) return YES;
+    return %orig;
+}
+
+- (void)setUserInteractionEnabled:(BOOL)enabled {
+    %orig(WARFreeView(self) ? YES : enabled);
+}
+
+// 自定义图标视图（widget 内容）的 hitTest 门控
 - (BOOL)isCustomIconImageViewHitTestingDisabled {
-    if (warEnabled && WARIsWidget(self)) return NO;
+    if (WARFreeView(self)) return NO;
     return %orig;
 }
 
 - (void)setCustomIconImageViewHitTestingDisabled:(BOOL)disabled {
-    %orig(warEnabled && WARIsWidget(self) ? NO : disabled);
+    %orig(WARFreeView(self) ? NO : disabled);
 }
 
 - (BOOL)allowsPassthroughHitTesting {
-    if (warEnabled && WARIsWidget(self)) return YES;
+    if (WARFreeView(self)) return YES;
+    return %orig;
+}
+
+// 关键：tap 手势的 delegate 门控。转场期间点击被拒最可能发生在这里。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    if (WARFreeView(self)) return YES;
+    return %orig;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    if (WARFreeView(self)) return YES;
     return %orig;
 }
 
 %end
 
-// ---------- 4. tap 决策层：只对 widget 放宽，避免转场期间被拒 ----------
+// ---------- 4. tap 决策层：只对 widget 放宽 ----------
 %hook SBHIconManager
 
 - (BOOL)iconShouldAllowTap:(id)icon {
-    if (warEnabled && WARIsWidget(icon)) return YES;
+    if (warEnabled && WARIsWidgetIcon(icon)) return YES;
     return %orig;
 }
 
 - (id)reasonToDisallowTapOnIconView:(id)view {
-    if (warEnabled && WARIsWidget(view)) return nil;
+    if (WARFreeView(view)) return nil;
     return %orig;
 }
 
