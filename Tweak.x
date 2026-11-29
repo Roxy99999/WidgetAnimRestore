@@ -1,5 +1,5 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.1.6  连续点按节流版)
+//  小组件动画恢复 — Tweak.x   (v1.1.7  连续点按节流 / 延迟 30ms)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
 //  ── 版本演进与证据 ──────────────────────────────────────
@@ -22,6 +22,12 @@
 //    - 真实启动（launchFromIconView / avocado）不改令牌 →
 //      "点开→上滑→再点"的正常打断不受影响
 //    - 另加 0.3s 补发冷却兜底，覆盖令牌时序的边界情况
+//
+//  v1.1.7：补发等待窗口 60ms → 30ms（用户反馈 60ms 仍可感知延迟）。
+//    这 60ms 是"等系统自己启动"的纯等待窗口（系统正常启动约 180ms），
+//    不是状态判断；调小不改变令牌去重/冷却逻辑，只让补发提前。
+//    保留最小异步窗口（30ms≈2帧），不做同步补发，避免与 %orig 系统链
+//    在同一调用栈竞争而重新引入黑底。
 //
 //  主开关关闭时完全走系统原逻辑。
 //
@@ -126,7 +132,7 @@ static BOOL WARIsWidgetView(id view) {
     warPendingTap = YES;
     unsigned long token = warLaunchToken;  // 捕获本次点击时的令牌
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{
         if (!warEnabled || !warPendingTap) return;
 
@@ -178,7 +184,7 @@ static BOOL WARIsWidgetView(id view) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.1.6 relaunch token + cooldown (fix repeated launch on multi-tap) ===");
+    WARLog("=== v1.1.7 relaunch token + cooldown, delay 30ms ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
