@@ -1,24 +1,16 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.1.0 启动链对齐版)
+//  小组件动画恢复 — Tweak.x   (v1.1.1 移除崩溃源版)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
-//  v1.0.9 日志（war_diag(5)）决定性证据：
-//  - 152 条 DISALLOW orig=(nil)、64 条 ALLOWTAP orig=1
-//    → 系统点击闸门从来没拦过，"强制放行"是白改
-//  - 16 次成功的 widget 启动全部是 AVOCADO requestLaunch → LAUNCH，
-//    没有一次经过 iconTapped；而 8 次失败点击全是只有 TAP iconTapped、无 LAUNCH
-//  - 普通图标(widget=0)则是 iconTapped → LAUNCH 同步紧随
+//  v1.1.0 真机反馈："快要成了，但动画中再点小组件会进安全模式"。
+//  安全模式 = SpringBoard 崩溃。最可能元凶是 v1.1.0 的方案 2 兜底：
+//  缓存 CHUISAvocadoRequestLaunchAction（一次性 BSAction）并原样重放。
+//  返回动画期间 vc 状态已变，重放失效 action 会触发内部断言崩溃。
 //
-//  根因：widget 与普通图标的启动链天生不同。
-//    普通图标：iconTapped → launchFromIconView（同一条链）
-//    widget：iconTapped 故意不启动，必须等 widget 托管层发 requestLaunch
-//            → SBHIconManager avocadoHostViewController:requestsLaunchWithAction:
-//            → launchFromIconView
-//  返回桌面动画期间托管层触摸被取消，AVOCADO 链断开 → 只剩 iconTapped 空转。
-//
-//  本版方案：widget 的 iconTapped 之后，若系统没有触发 launch，主动补发一次。
-//  因成功点击从不走 iconTapped（日志证明两者互斥），补发不会与正常启动重复；
-//  再用 warLastLaunch 时间戳做二次去重，彻底防重复启动。
+//  日志证据：16 次成功启动全部走方案 1（launchActionsForIconView →
+//  launchFromIconView:withActions:），方案 2 只是兜底，从未被证明必要。
+//  v1.1.1 直接删除方案 2，只保留方案 1 —— 保住"快要成了"的效果，
+//  同时去掉最可疑的崩溃源。
 //
 //  主开关关闭时完全走系统原逻辑。
 //
@@ -31,10 +23,6 @@
 static NSString *const kDomain = @"com.roxy.widgetanimrestore";
 static BOOL warEnabled = YES;
 static double warLastLaunch = 0;
-
-// 缓存最近一次真实成功的 widget 启动参数（vc + action），作为补发兜底
-static id warCachedAvocadoVC = nil;
-static id warCachedLaunchAction = nil;
 
 static void WARReloadPrefs(void) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
@@ -89,10 +77,9 @@ static BOOL WARIsWidgetView(id view) {
 
 %end
 
-// ── SBHIconManager：对齐 widget 启动链 ─────────────────────────
+// ── SBHIconManager：对齐 widget 启动链（只保留安全的方案 1）────
 %hook SBHIconManager
 
-// 记录任何一次真实启动的时间，用于去重
 - (void)launchFromIconView:(id)view withActions:(id)actions {
     warLastLaunch = CFAbsoluteTimeGetCurrent();
     WARLog("LAUNCH widget=%d", WARIsWidgetView(view));
@@ -101,10 +88,6 @@ static BOOL WARIsWidgetView(id view) {
 
 - (void)avocadoHostViewController:(id)vc requestsLaunchWithAction:(id)action {
     WARLog("AVOCADO requestLaunch");
-    // 缓存真实成功的启动参数：补发时原样重放最可靠
-    if (vc) warCachedAvocadoVC = vc;
-    if (action) warCachedLaunchAction = action;
-    warLastLaunch = CFAbsoluteTimeGetCurrent();
     %orig;
 }
 
@@ -115,33 +98,28 @@ static BOOL WARIsWidgetView(id view) {
     // 先执行系统原逻辑：普通图标在这里就会启动；widget 不会。
     %orig;
 
-    if (warEnabled && widget) {
-        double now = CFAbsoluteTimeGetCurrent();
-        // 若系统刚刚已经启动过（本次点击走了 AVOCADO 链），不重复补发
-        if (now - warLastLaunch > 0.25) {
-            // 方案 1：用 launchActionsForIconView: 生成 actions（普通图标同款）
-            id actions = ((id (*)(id, SEL, id))objc_msgSend)(
-                self, @selector(launchActionsForIconView:), icon);
-            if (actions) {
-                WARLog("RELAUNCH via launchActions (gap=%.3f)", now - warLastLaunch);
-                warLastLaunch = CFAbsoluteTimeGetCurrent();
-                ((void (*)(id, SEL, id, id))objc_msgSend)(
-                    self, @selector(launchFromIconView:withActions:), icon, actions);
-            }
-            // 方案 2：兜底，原样重放最近一次真实成功的 AVOCADO 启动
-            else if (warCachedAvocadoVC && warCachedLaunchAction) {
-                WARLog("RELAUNCH via cached AVOCADO (gap=%.3f)", now - warLastLaunch);
-                warLastLaunch = CFAbsoluteTimeGetCurrent();
-                ((void (*)(id, SEL, id, id))objc_msgSend)(
-                    self, @selector(avocadoHostViewController:requestsLaunchWithAction:),
-                    warCachedAvocadoVC, warCachedLaunchAction);
-            } else {
-                WARLog("RELAUNCH SKIP: no actions and no cache");
-            }
-        } else {
-            WARLog("RELAUNCH SKIP: recent launch (gap=%.3f)", now - warLastLaunch);
-        }
+    if (!warEnabled || !widget) return;
+
+    double now = CFAbsoluteTimeGetCurrent();
+    // 若系统刚刚已经启动过（本次点击走了 AVOCADO 链），不重复补发
+    if (now - warLastLaunch <= 0.25) {
+        WARLog("RELAUNCH SKIP: recent launch (gap=%.3f)", now - warLastLaunch);
+        return;
     }
+
+    // 只走方案 1：用 launchActionsForIconView: 生成 actions（普通图标同款）。
+    // 已删除 v1.1.0 的方案 2（重放缓存 AVOCADO action），那是安全模式最可疑元凶。
+    id actions = ((id (*)(id, SEL, id))objc_msgSend)(
+        self, @selector(launchActionsForIconView:), icon);
+    if (!actions) {
+        WARLog("RELAUNCH SKIP: actions=nil");
+        return;
+    }
+
+    WARLog("RELAUNCH via launchActions (gap=%.3f)", now - warLastLaunch);
+    warLastLaunch = CFAbsoluteTimeGetCurrent();
+    ((void (*)(id, SEL, id, id))objc_msgSend)(
+        self, @selector(launchFromIconView:withActions:), icon, actions);
 }
 
 %end
@@ -154,7 +132,7 @@ static BOOL WARIsWidgetView(id view) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.1.0 launch-chain alignment ===");
+    WARLog("=== v1.1.1 safe relaunch (no cached action) ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
