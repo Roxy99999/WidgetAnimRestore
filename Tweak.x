@@ -1,5 +1,5 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.1.2  重建 AVOCADO 链版)
+//  小组件动画恢复 — Tweak.x   (v1.1.5  重建 AVOCADO 链版 / 延迟 60ms)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
 //  ── 版本演进与证据 ──────────────────────────────────────
@@ -19,7 +19,7 @@
 //    （头文件确认存在，IMP=0x536c）——系统自己生成新 action，
 //    不碰一次性 action → 既走对链，又避开 v1.1.0 的崩溃。
 //    host VC 用 __weak 缓存，失效即 nil，不产生野指针。
-//    用"延迟 80ms 检查"判断系统是否已经启动，避免旧版 0.25s 去重窗口
+//    用"延迟 60ms 检查"判断系统是否已经启动，避免旧版 0.25s 去重窗口
 //    把"点开→上滑→马上再点"的快速连点误判成已启动而吞掉。
 //
 //  主开关关闭时完全走系统原逻辑。
@@ -119,16 +119,16 @@ static BOOL WARIsWidgetView(id view) {
 
     if (!warEnabled || !widget) return;
 
-    // 标记本次点击待确认；给系统 80ms 走完自己的启动链。
+    // 标记本次点击待确认；给系统 60ms 走完自己的启动链。
     warPendingTap = YES;
     warTapTime = CFAbsoluteTimeGetCurrent();
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{
         if (!warEnabled || !warPendingTap) return;
         warPendingTap = NO;
 
-        // 80ms 内没有任何真实启动 → 系统这次点击被动画吃掉了，补发。
+        // 60ms 内没有任何真实启动 → 系统这次点击被动画吃掉了，补发。
         id vc = warCachedHostVC;
         if (!vc) {
             WARLog("RELAUNCH SKIP: hostVC=nil");
@@ -155,7 +155,7 @@ static BOOL WARIsWidgetView(id view) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.1.2 AVOCADO relaunch via no-arg requestLaunch ===");
+    WARLog("=== v1.1.5 AVOCADO relaunch via no-arg requestLaunch (delay 60ms) ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
