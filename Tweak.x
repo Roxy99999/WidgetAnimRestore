@@ -53,8 +53,6 @@ static BOOL WARIsWidget(id obj) {
         CFSTR("com.roxy.widgetanimrestore/prefschanged"),
         NULL,
         CFNotificationSuspensionBehaviorDeliverImmediately);
-
-    %init;
 }
 
 // ---------- 1. widget 堆叠视图：hitTest / 交互始终开启 ----------
