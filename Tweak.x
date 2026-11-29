@@ -1,15 +1,16 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.0.1)
+//  小组件动画恢复 — Tweak.x   (v1.0.2)
 //  目标：iOS 15.4.1 / Dopamine (rootless)
-//  效果：从 App 上滑返回主屏幕的转场期间，桌面小组件也能立刻再次点击，
-//        表现和普通 App 图标一样可以随时开关。
 //
-//  v1.0.1 修复：
-//  - v1.0.0 用 SBWidgetIcon 类名判断是不是 widget，15.4.1 上该类名可能不同，
-//    导致所有 widget 专属 hook 被跳过 → 完全无效。
-//    改为用运行时特征：SBIconView 的 customIconImageViewController 只有 widget 才有。
-//  - 补上最关键的 tap 手势门控 gestureRecognizer:shouldReceiveTouch: /
-//    gestureRecognizerShouldBegin: 和 SBIconView 的 userInteractionEnabled。
+//  v1.0.2 修复：
+//  - v1.0.1 改写了 SBIconView / SBHWidgetStackViewController 的
+//    userInteractionEnabled 以及 hitTest 相关属性。SpringBoard 在 widget
+//    启动动画里依赖这些状态构建背景视图，强制改写让动画走了错误分支，
+//    结果背景瞬间纯黑。本版把这些全部移除，不再碰任何 view 状态。
+//  - 补上 _delegateTapAllowed —— 这是 SBIconView 判断本次 tap 是否被允许的
+//    总开关，之前版本漏掉了这个最直接的点。
+//  - 只保留纯 tap 决策门控（返回 YES/NO，不改 view 状态），不会破坏动画。
+//  - 加轻量诊断：把命中的 hook 写进 /var/jb/tmp/war_diag.txt，便于定位。
 //
 
 #import <UIKit/UIKit.h>
@@ -17,6 +18,17 @@
 
 static NSString *const kDomain = @"com.roxy.widgetanimrestore";
 static BOOL warEnabled = YES;
+
+// 轻量诊断：最多写 120 行，避免刷屏；不影响功能
+static void WARNote(const char *tag) {
+    static int count = 0;
+    if (count++ >= 120) return;
+    FILE *f = fopen("/var/jb/tmp/war_diag.txt", "a");
+    if (f) {
+        fprintf(f, "%s\n", tag);
+        fclose(f);
+    }
+}
 
 static void WARReloadPrefs() {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
@@ -30,8 +42,8 @@ static void WARReloadPrefs() {
     if (raw) CFRelease(raw);
 }
 
-// 可靠的 widget 判断：SBIconView 的 customIconImageViewController 只有 widget 才有。
-// 不依赖 SBWidgetIcon 这类在 15.4.1 可能改名的私有类名。
+// 用运行时特征判断是不是 widget：SBIconView 的 customIconImageViewController
+// 只有 widget 才有，不依赖可能在 15.4.1 改名的私有类名。
 static BOOL WARIsWidgetView(id view) {
     if (!view) return NO;
     SEL sel = NSSelectorFromString(@"customIconImageViewController");
@@ -43,7 +55,7 @@ static BOOL WARIsWidgetView(id view) {
     return vc != nil;
 }
 
-// icon 模型层判断，仅作为 tap 决策层的兜底（多个可能类名都试一遍）
+// icon 模型层判断（SBHIconManager 回调传进来的是 icon 模型，不是 view）
 static BOOL WARIsWidgetIcon(id icon) {
     if (!icon) return NO;
     static dispatch_once_t once;
@@ -54,6 +66,14 @@ static BOOL WARIsWidgetIcon(id icon) {
     for (NSString *name in names) {
         Class c = objc_getClass(name.UTF8String);
         if (c && [icon isKindOfClass:c]) return YES;
+    }
+    // 兜底：很多 widget icon 都有 isWidget 方法
+    if ([icon respondsToSelector:NSSelectorFromString(@"isWidget")]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id v = [icon performSelector:NSSelectorFromString(@"isWidget")];
+#pragma clang diagnostic pop
+        if ([v isKindOfClass:[NSNumber class]] && [v boolValue]) return YES;
     }
     return NO;
 }
@@ -70,6 +90,7 @@ static BOOL WARFreeView(id view) {
     NSString *bid = [[NSBundle mainBundle] bundleIdentifier];
     if (![bid isEqualToString:@"com.apple.springboard"]) return;
 
+    WARNote("===CTOR loaded===");
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(),
@@ -80,90 +101,53 @@ static BOOL WARFreeView(id view) {
         CFNotificationSuspensionBehaviorDeliverImmediately);
 }
 
-// ---------- 1. widget 堆叠视图：hitTest / 交互始终开启 ----------
-%hook SBHWidgetStackViewController
-
-- (BOOL)isWidgetHitTestingDisabled {
-    if (warEnabled) return NO;
-    return %orig;
-}
-
-- (BOOL)isUserInteractionEnabled {
-    if (warEnabled) return YES;
-    return %orig;
-}
-
-- (void)setUserInteractionEnabled:(BOOL)enabled {
-    %orig(warEnabled ? YES : enabled);
-}
-
-%end
-
-// ---------- 2. Today View / 其他 surface 的 widget 包装视图 ----------
-%hook SBHMultiplexingWrapperViewController
-
-- (BOOL)isUserInteractionEnabled {
-    if (warEnabled) return YES;
-    return %orig;
-}
-
-- (void)setUserInteractionEnabled:(BOOL)enabled {
-    %orig(warEnabled ? YES : enabled);
-}
-
-%end
-
-// ---------- 3. SBIconView：widget 的交互与 tap 手势全程放行 ----------
+// 只保留纯 tap 门控：这些方法只返回 YES/NO，不改写任何 view 状态或属性，
+// 因此不会影响 SpringBoard 的启动动画渲染（背景变黑的根因就在这里）。
 %hook SBIconView
 
-// 系统转场时会关掉整个 iconView 的交互，这里对 widget 强制开
-- (BOOL)isUserInteractionEnabled {
-    if (WARFreeView(self)) return YES;
+// tap 总开关：SBIconView 通过它判断本次点击是否被 delegate 允许。
+- (BOOL)_delegateTapAllowed {
+    if (WARFreeView(self)) {
+        WARNote("_delegateTapAllowed -> YES (widget)");
+        return YES;
+    }
     return %orig;
 }
 
-- (void)setUserInteractionEnabled:(BOOL)enabled {
-    %orig(WARFreeView(self) ? YES : enabled);
-}
-
-// 自定义图标视图（widget 内容）的 hitTest 门控
-- (BOOL)isCustomIconImageViewHitTestingDisabled {
-    if (WARFreeView(self)) return NO;
-    return %orig;
-}
-
-- (void)setCustomIconImageViewHitTestingDisabled:(BOOL)disabled {
-    %orig(WARFreeView(self) ? NO : disabled);
-}
-
-- (BOOL)allowsPassthroughHitTesting {
-    if (WARFreeView(self)) return YES;
-    return %orig;
-}
-
-// 关键：tap 手势的 delegate 门控。转场期间点击被拒最可能发生在这里。
+// tap 手势的两个 delegate 门控
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
-    if (WARFreeView(self)) return YES;
+    if (WARFreeView(self)) {
+        WARNote("shouldReceiveTouch -> YES (widget)");
+        return YES;
+    }
     return %orig;
 }
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
-    if (WARFreeView(self)) return YES;
+    if (WARFreeView(self)) {
+        WARNote("gestureShouldBegin -> YES (widget)");
+        return YES;
+    }
     return %orig;
 }
 
 %end
 
-// ---------- 4. tap 决策层：只对 widget 放宽 ----------
 %hook SBHIconManager
 
 - (BOOL)iconShouldAllowTap:(id)icon {
-    if (warEnabled && WARIsWidgetIcon(icon)) return YES;
+    if (warEnabled && WARIsWidgetIcon(icon)) {
+        WARNote("iconShouldAllowTap -> YES (widget)");
+        return YES;
+    }
     return %orig;
 }
 
 - (id)reasonToDisallowTapOnIconView:(id)view {
-    if (WARFreeView(view)) return nil;
+    if (WARFreeView(view)) {
+        WARNote("reasonToDisallow -> nil (widget)");
+        return nil;
+    }
     return %orig;
 }
 
