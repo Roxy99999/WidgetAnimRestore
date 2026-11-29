@@ -102,6 +102,18 @@ static void WARLog(const char *fmt, ...) {
 
 %hook CHUISAvocadoHostViewController
 
+// 方案 A（调研确认最低风险、恢复 _handleTap 链路的关键）：
+// 强制 widget 托管视图与宿主共享触摸，让原本交给 widget 扩展进程的触摸
+// 交回 SpringBoard。动画期间系统会把这个置 NO，这里强制 YES。
+// 调研确认：不影响 home 手势、不影响 widget 堆叠滚动、不影响编辑模式。
+- (void)setAvocadoViewShouldShareTouchesWithHost:(BOOL)enabled {
+    if (warEnabled) {
+        %orig(YES);
+    } else {
+        %orig(enabled);
+    }
+}
+
 - (id)cancelTouchesForCurrentEventInHostedContent {
     if (warEnabled && warAnimating) {
         WARLog("HOST cancelTouches SKIPPED (anim)");
