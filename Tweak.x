@@ -1,26 +1,27 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.1.5  重建 AVOCADO 链版 / 延迟 60ms)
+//  小组件动画恢复 — Tweak.x   (v1.1.6  连续点按节流版)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
 //  ── 版本演进与证据 ──────────────────────────────────────
-//  v1.1.1 反馈："开关开着但完全没效果"。
-//    根因：方案1（launchActionsForIconView → launchFromIconView）是普通图标
-//    同款启动链；war_diag(5) 证明 widget 启动从不走这条链，走的是 AVOCADO 链：
-//      CHUISAvocadoHostViewController -requestLaunch
-//        → SBHIconManager -avocadoHostViewController:requestsLaunchWithAction:
-//        → launchFromIconView:withActions:
-//    所以方案1对 widget 是空转。
+//  v1.1.2/1.1.5：补发改走 AVOCADO 链的无参 requestLaunch（系统自己生成
+//    新 action，不重放一次性 BSAction → 避开 v1.1.0 安全模式）。已真机成功。
 //
-//  v1.1.0 "快要成了"靠的是方案2：重放缓存的 CHUISAvocadoRequestLaunchAction。
-//    那是**一次性 BSAction**，重放失效 action 触发内部断言 → 安全模式。
+//  v1.1.5 遗留两个视觉 bug（用户真机视频）：
+//    bug1：触发效果后连续点按多次 → App 卡片浮起时背景变纯黑（正常应是模糊桌面）
+//    bug2：负一屏打断动画 → 其他 widget 短暂变空白/粉色块，之后自动恢复
+//    共同根因：iconTapped 每次点击都挂一个独立 60ms dispatch_after，
+//    每个 block 只看全局 warPendingTap。点击间隔 >60ms（人手必然）时，
+//    前一次 block 补发完把 warPendingTap 置 NO，后一次点击又置 YES →
+//    同一次转场里 requestLaunch 被调用 N 次 → 启动动画反复触发 →
+//    转场 snapshot 反复失效 → 黑底 / 其他 widget 快照错乱（转场结束后重绘恢复）。
 //
-//  v1.1.2 方案：
-//    补发改走 AVOCADO 链，但调用 host VC 的**无参 requestLaunch**
-//    （头文件确认存在，IMP=0x536c）——系统自己生成新 action，
-//    不碰一次性 action → 既走对链，又避开 v1.1.0 的崩溃。
-//    host VC 用 __weak 缓存，失效即 nil，不产生野指针。
-//    用"延迟 60ms 检查"判断系统是否已经启动，避免旧版 0.25s 去重窗口
-//    把"点开→上滑→马上再点"的快速连点误判成已启动而吞掉。
+//  v1.1.6 修复：递增令牌（warLaunchToken）
+//    - 点击时捕获当前令牌到 block；补发后令牌 +1
+//    - 排队中的旧 block 执行时令牌不匹配 → 直接丢弃
+//    - 一次连击（无论次数/间隔）只有第一次补发生效
+//    - 真实启动（launchFromIconView / avocado）不改令牌 →
+//      "点开→上滑→再点"的正常打断不受影响
+//    - 另加 0.3s 补发冷却兜底，覆盖令牌时序的边界情况
 //
 //  主开关关闭时完全走系统原逻辑。
 //
@@ -32,9 +33,10 @@
 
 static NSString *const kDomain = @"com.roxy.widgetanimrestore";
 static BOOL warEnabled = YES;
-static double warLastLaunch = 0;
+static double warLastLaunch = 0;          // 任意真实启动时间（含补发后系统回调）
 static BOOL warPendingTap = NO;
-static double warTapTime = 0;
+static double warLastRelaunch = 0;        // 上次"主动补发"时间（冷却用）
+static unsigned long warLaunchToken = 0;  // 补发令牌：每次补发 +1，废弃排队中的旧 block
 static __weak id warCachedHostVC = nil;
 
 static void WARReloadPrefs(void) {
@@ -96,6 +98,8 @@ static BOOL WARIsWidgetView(id view) {
 - (void)launchFromIconView:(id)view withActions:(id)actions {
     warLastLaunch = CFAbsoluteTimeGetCurrent();
     warPendingTap = NO;
+    // 注意：不动 warLaunchToken —— 真实启动不应让正在等待的补发 block 失效，
+    // 否则"点开→上滑→再点"的正常打断会被吞掉。
     WARLog("LAUNCH widget=%d", WARIsWidgetView(view));
     %orig;
 }
@@ -119,16 +123,30 @@ static BOOL WARIsWidgetView(id view) {
 
     if (!warEnabled || !widget) return;
 
-    // 标记本次点击待确认；给系统 60ms 走完自己的启动链。
     warPendingTap = YES;
-    warTapTime = CFAbsoluteTimeGetCurrent();
+    unsigned long token = warLaunchToken;  // 捕获本次点击时的令牌
 
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_MSEC),
                    dispatch_get_main_queue(), ^{
         if (!warEnabled || !warPendingTap) return;
+
+        // 期间已发生过补发 → 本 block 是连击产生的冗余补发，丢弃。
+        if (token != warLaunchToken) {
+            WARLog("RELAUNCH SKIP: stale token (%lu != %lu)", token, warLaunchToken);
+            warPendingTap = NO;
+            return;
+        }
+
+        double now = CFAbsoluteTimeGetCurrent();
+        // 兜底冷却：0.3s 内已经补发过就不再补发。
+        if (warLastRelaunch > 0 && now - warLastRelaunch < 0.30) {
+            WARLog("RELAUNCH SKIP: cooldown (gap=%.3f)", now - warLastRelaunch);
+            warPendingTap = NO;
+            return;
+        }
+
         warPendingTap = NO;
 
-        // 60ms 内没有任何真实启动 → 系统这次点击被动画吃掉了，补发。
         id vc = warCachedHostVC;
         if (!vc) {
             WARLog("RELAUNCH SKIP: hostVC=nil");
@@ -138,8 +156,13 @@ static BOOL WARIsWidgetView(id view) {
             WARLog("RELAUNCH SKIP: vc has no requestLaunch");
             return;
         }
-        WARLog("RELAUNCH via requestLaunch vc=%s", class_getName([vc class]));
-        warLastLaunch = CFAbsoluteTimeGetCurrent();
+
+        // 先推进令牌，再发起补发：同一时刻排队的其它 block 会看到令牌已变而跳过。
+        warLaunchToken++;
+        warLastRelaunch = CFAbsoluteTimeGetCurrent();
+        warLastLaunch = warLastRelaunch;
+
+        WARLog("RELAUNCH via requestLaunch token=%lu", warLaunchToken);
         // 无参入口：系统自己生成新的 action，不重放失效 BSAction。
         ((void (*)(id, SEL))objc_msgSend)(vc, @selector(requestLaunch));
     });
@@ -155,7 +178,7 @@ static BOOL WARIsWidgetView(id view) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.1.5 AVOCADO relaunch via no-arg requestLaunch (delay 60ms) ===");
+    WARLog("=== v1.1.6 relaunch token + cooldown (fix repeated launch on multi-tap) ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
