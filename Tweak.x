@@ -1,31 +1,28 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.1.4  时序优化版)
+//  小组件动画恢复 — Tweak.x   (v1.1.2  重建 AVOCADO 链版)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
-//  ── 基于 v1.1.2（已真机成功）的优化 ─────────────────────
-//  目标：提升成功率 + 跟手度，且绝不重复启动。
+//  ── 版本演进与证据 ──────────────────────────────────────
+//  v1.1.1 反馈："开关开着但完全没效果"。
+//    根因：方案1（launchActionsForIconView → launchFromIconView）是普通图标
+//    同款启动链；war_diag(5) 证明 widget 启动从不走这条链，走的是 AVOCADO 链：
+//      CHUISAvocadoHostViewController -requestLaunch
+//        → SBHIconManager -avocadoHostViewController:requestsLaunchWithAction:
+//        → launchFromIconView:withActions:
+//    所以方案1对 widget 是空转。
 //
-//  【技术矛盾】
-//   war_diag(5) 实测：正常点击 widget 后，系统约 180ms 才真正启动
-//   (TAP 9.362 → AVOCADO+LAUNCH 9.542)。v1.1.2 固定 80ms 补发，
-//   正常点击时会抢在系统前补发 → 重复启动。
+//  v1.1.0 "快要成了"靠的是方案2：重放缓存的 CHUISAvocadoRequestLaunchAction。
+//    那是**一次性 BSAction**，重放失效 action 触发内部断言 → 安全模式。
 //
-//  【解法：双路径】
-//   日志证据 war_diag(2)：
-//     动画期：427-428 行 stack/host cancelTouchesForCurrentEventInHostedContent
-//     正常点击：552-558 行 _handleTap → iconTapped → launchFromIconView（无 cancel）
-//   用"最近是否发生 hosted-content 触摸取消"作为动画期信号：
-//     · 动画期点击 → 立即补发（跟手；此时系统本就不会启动，不会重复）
-//     · 正常点击   → 等 220ms 让系统自己启动（180ms 就完成，不会误补发）
+//  v1.1.2 方案：
+//    补发改走 AVOCADO 链，但调用 host VC 的**无参 requestLaunch**
+//    （头文件确认存在，IMP=0x536c）——系统自己生成新 action，
+//    不碰一次性 action → 既走对链，又避开 v1.1.0 的崩溃。
+//    host VC 用 __weak 缓存，失效即 nil，不产生野指针。
+//    用"延迟 80ms 检查"判断系统是否已经启动，避免旧版 0.25s 去重窗口
+//    把"点开→上滑→马上再点"的快速连点误判成已启动而吞掉。
 //
-//  【成功率提升】
-//   host VC 获取：先从当前点击的 icon 视图层级实时查找，找不到再用缓存兜底
-//   （v1.1.2 只用 __weak 缓存，动画期 VC 若被释放则补发 SKIP）。
-//
-//  【安全】
-//   - 不重放一次性 BSAction、不 hook 系统启动方法、不改 hitTest 之外的状态
-//   - cancelTouches hook 只记录状态、原样 %orig，不干扰系统触摸取消
-//   - 主开关关闭时 100% 走系统原逻辑
+//  主开关关闭时完全走系统原逻辑。
 //
 
 #import <UIKit/UIKit.h>
@@ -37,9 +34,8 @@ static NSString *const kDomain = @"com.roxy.widgetanimrestore";
 static BOOL warEnabled = YES;
 static double warLastLaunch = 0;
 static BOOL warPendingTap = NO;
+static double warTapTime = 0;
 static __weak id warCachedHostVC = nil;
-static BOOL warCancelRecent = NO;
-static double warCancelTime = 0;
 
 static void WARReloadPrefs(void) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
@@ -69,51 +65,14 @@ static void WARLog(const char *fmt, ...) {
     fclose(f);
 }
 
-static id WARGet(id obj, SEL sel) {
-    if (!obj || ![obj respondsToSelector:sel]) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
-}
-
 static BOOL WARIsWidgetView(id view) {
     if (!view) return NO;
-    return WARGet(view, @selector(customIconImageViewController)) != nil;
+    SEL sel = @selector(customIconImageViewController);
+    if (![view respondsToSelector:sel]) return NO;
+    return ((id (*)(id, SEL))objc_msgSend)(view, sel) != nil;
 }
 
-// 从 VC 层级里实时找 CHUISAvocadoHostViewController
-static id WARFindAvocadoVC(id vc, int depth) {
-    if (!vc || depth > 4) return nil;
-    Class cls = NSClassFromString(@"CHUISAvocadoHostViewController");
-    if (cls && [vc isKindOfClass:cls]) return vc;
-    NSArray *kids = WARGet(vc, @selector(childViewControllers));
-    if ([kids isKindOfClass:[NSArray class]]) {
-        for (id kid in kids) {
-            id r = WARFindAvocadoVC(kid, depth + 1);
-            if (r) return r;
-        }
-    }
-    return nil;
-}
-
-// 补发：实时找 host VC + 缓存兜底
-static BOOL WARDoRelaunch(id iconView) {
-    id vc = nil;
-    id customVC = WARGet(iconView, @selector(customIconImageViewController));
-    if (customVC) vc = WARFindAvocadoVC(customVC, 0);
-    BOOL fromCache = NO;
-    if (!vc) { vc = warCachedHostVC; fromCache = YES; }
-    if (!vc) { WARLog("RELAUNCH SKIP: no hostVC"); return NO; }
-    if (![vc respondsToSelector:@selector(requestLaunch)]) {
-        WARLog("RELAUNCH SKIP: no requestLaunch");
-        return NO;
-    }
-    WARLog("RELAUNCH requestLaunch from=%s vc=%s",
-           fromCache ? "cache" : "live", class_getName([vc class]));
-    warLastLaunch = CFAbsoluteTimeGetCurrent();
-    ((void (*)(id, SEL))objc_msgSend)(vc, @selector(requestLaunch));
-    return YES;
-}
-
-// ── SBIconView：保留 v1.1.2 已验证安全的 hitTest 门控 ──
+// ── SBIconView：保留已验证安全的 hitTest 门控（让 widget 能收到 tap）───
 %hook SBIconView
 
 - (void)setCustomIconImageViewHitTestingDisabled:(BOOL)disabled {
@@ -131,20 +90,7 @@ static BOOL WARDoRelaunch(id iconView) {
 
 %end
 
-// ── CHUISAvocadoHostViewController：只记录"触摸被取消"信号 ──
-%hook CHUISAvocadoHostViewController
-
-- (id)cancelTouchesForCurrentEventInHostedContent {
-    if (warEnabled) {
-        warCancelRecent = YES;
-        warCancelTime = CFAbsoluteTimeGetCurrent();
-    }
-    return %orig;
-}
-
-%end
-
-// ── SBHIconManager：双路径补发 ──
+// ── SBHIconManager：走 AVOCADO 链补发（无参 requestLaunch）────
 %hook SBHIconManager
 
 - (void)launchFromIconView:(id)view withActions:(id)actions {
@@ -155,43 +101,48 @@ static BOOL WARDoRelaunch(id iconView) {
 }
 
 - (void)avocadoHostViewController:(id)vc requestsLaunchWithAction:(id)action {
+    // 弱引用缓存 host VC：补发时用同一个 VC 的无参 requestLaunch。
+    // 不缓存 action（一次性 BSAction，重放会崩）。
     if (vc) warCachedHostVC = vc;
     warLastLaunch = CFAbsoluteTimeGetCurrent();
     warPendingTap = NO;
+    WARLog("AVOCADO requestLaunch vc=%s", vc ? class_getName([vc class]) : "nil");
     %orig;
 }
 
 - (void)iconTapped:(id)icon {
     BOOL widget = WARIsWidgetView(icon);
-    %orig;  // 系统原逻辑先走
+    WARLog("TAP iconTapped widget=%d", widget);
+
+    // 先执行系统原逻辑：普通图标在这里就启动；widget 不启动。
+    %orig;
 
     if (!warEnabled || !widget) return;
 
-    double now = CFAbsoluteTimeGetCurrent();
-    // 刚启动过（本次点击已由系统处理）→ 不补发
-    if (now - warLastLaunch < 0.35) {
-        WARLog("TAP widget=1 SKIP recent launch (gap=%.3f)", now - warLastLaunch);
-        return;
-    }
+    // 标记本次点击待确认；给系统 80ms 走完自己的启动链。
+    warPendingTap = YES;
+    warTapTime = CFAbsoluteTimeGetCurrent();
 
-    // 动画期信号：最近 800ms 内发生过 hosted-content 触摸取消
-    BOOL animPhase = warCancelRecent && (now - warCancelTime < 0.8);
-    WARLog("TAP widget=1 anim=%d cancelAge=%.3f", animPhase, now - warCancelTime);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+        if (!warEnabled || !warPendingTap) return;
+        warPendingTap = NO;
 
-    if (animPhase) {
-        // 动画期：系统不会启动这次点击 → 立即补发（跟手、不重复）
-        WARDoRelaunch(icon);
-    } else {
-        // 正常点击：给系统 220ms 走完自己的启动链（实测 180ms）
-        warPendingTap = YES;
-        id iconRef = icon;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 220 * NSEC_PER_MSEC),
-                       dispatch_get_main_queue(), ^{
-            if (!warEnabled || !warPendingTap) return;
-            warPendingTap = NO;
-            WARDoRelaunch(iconRef);
-        });
-    }
+        // 80ms 内没有任何真实启动 → 系统这次点击被动画吃掉了，补发。
+        id vc = warCachedHostVC;
+        if (!vc) {
+            WARLog("RELAUNCH SKIP: hostVC=nil");
+            return;
+        }
+        if (![vc respondsToSelector:@selector(requestLaunch)]) {
+            WARLog("RELAUNCH SKIP: vc has no requestLaunch");
+            return;
+        }
+        WARLog("RELAUNCH via requestLaunch vc=%s", class_getName([vc class]));
+        warLastLaunch = CFAbsoluteTimeGetCurrent();
+        // 无参入口：系统自己生成新的 action，不重放失效 BSAction。
+        ((void (*)(id, SEL))objc_msgSend)(vc, @selector(requestLaunch));
+    });
 }
 
 %end
@@ -204,7 +155,7 @@ static BOOL WARDoRelaunch(id iconView) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.1.4 dual-phase relaunch (anim=immediate / normal=220ms) ===");
+    WARLog("=== v1.1.2 AVOCADO relaunch via no-arg requestLaunch ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
