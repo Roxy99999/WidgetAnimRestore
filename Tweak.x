@@ -1,5 +1,5 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.1.7  连续点按节流 / 延迟 30ms)
+//  小组件动画恢复 — Tweak.x   (v1.1.8  负一屏隔离 / 延迟 30ms)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
 //  ── 版本演进与证据 ──────────────────────────────────────
@@ -29,11 +29,18 @@
 //    保留最小异步窗口（30ms≈2帧），不做同步补发，避免与 %orig 系统链
 //    在同一调用栈竞争而重新引入黑底。
 //
+//  v1.1.8：负一屏（Today View）完全隔离 —— 用户反馈负一屏用打断动画时
+//    其他 widget 短暂变空白/粉色块（快照竞态，属 CHUIS 渲染层）。精细调
+//    补发时机无法根除，改为负一屏不补发、完全走系统原逻辑；桌面（主屏）
+//    补发链一丝不动，核心打断功能保持。判断用响应链检测 SBHTodayViewController
+//    （真机 sbh.bin 确认存在），与转场状态无关，避免 v1.1.4 那种误判。
+//
 //  主开关关闭时完全走系统原逻辑。
 //
 
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
+#import <objc/runtime.h>
 #include <stdio.h>
 #include <stdarg.h>
 
@@ -78,6 +85,42 @@ static BOOL WARIsWidgetView(id view) {
     SEL sel = @selector(customIconImageViewController);
     if (![view respondsToSelector:sel]) return NO;
     return ((id (*)(id, SEL))objc_msgSend)(view, sel) != nil;
+}
+
+// 判断被点击的 SBIconView 是否位于负一屏（Today View）。
+// 真机 sbh.bin 确认存在 SBHTodayViewController（iOS 15 负一屏宿主控制器）；
+// 沿响应链 UIView → superview → 宿主 VC 上行，遇到 Today 控制器即为负一屏。
+// 该判断只看 view 归属，与转场状态无关，避免 v1.1.4 那种误判。
+static BOOL WARIsTodayViewIcon(id iconView, BOOL *didCheck) {
+    if (didCheck) *didCheck = NO;
+    if (!iconView) return NO;
+
+    // 候选类名：iOS 15.4.1 是 SBHTodayViewController，SBTodayViewController 作兼容兜底。
+    static Class sTodayClasses[2];
+    static unsigned long sTodayCount = 0;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const char *names[] = { "SBHTodayViewController", "SBTodayViewController" };
+        for (unsigned long i = 0; i < 2; i++) {
+            Class c = objc_getClass(names[i]);
+            if (c) sTodayClasses[sTodayCount++] = c;
+        }
+    });
+    if (didCheck) *didCheck = YES;
+    if (sTodayCount == 0) return NO;
+
+    // nextResponder：UIView → 父 view → 宿主 UIViewController → window → app。
+    id resp = iconView;
+    for (int hop = 0; resp && hop < 32; hop++) {
+        for (unsigned long i = 0; i < sTodayCount; i++) {
+            if ([resp isKindOfClass:sTodayClasses[i]]) return YES;
+        }
+        if (![resp respondsToSelector:@selector(nextResponder)]) break;
+        id next = ((id (*)(id, SEL))objc_msgSend)(resp, @selector(nextResponder));
+        if (next == resp) break;
+        resp = next;
+    }
+    return NO;
 }
 
 // ── SBIconView：保留已验证安全的 hitTest 门控（让 widget 能收到 tap）───
@@ -128,6 +171,16 @@ static BOOL WARIsWidgetView(id view) {
     %orig;
 
     if (!warEnabled || !widget) return;
+
+    // v1.1.8：负一屏（Today View）完全隔离，不补发、走系统原生行为。
+    // 桌面 widget 不受影响，核心打断功能照常。
+    BOOL didCheck = NO;
+    BOOL today = WARIsTodayViewIcon(icon, &didCheck);
+    WARLog("TAP today=%d checked=%d", today, didCheck);
+    if (today) {
+        WARLog("RELAUNCH SKIP: today view (native behavior)");
+        return;
+    }
 
     warPendingTap = YES;
     unsigned long token = warLaunchToken;  // 捕获本次点击时的令牌
@@ -184,7 +237,7 @@ static BOOL WARIsWidgetView(id view) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.1.7 relaunch token + cooldown, delay 30ms ===");
+    WARLog("=== v1.1.8 today-view isolated, delay 30ms ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
