@@ -48,14 +48,16 @@ cp "$ROOT/layout/Library/PreferenceLoader/Preferences/WidgetAnimRestore.plist" "
 cp "$ROOT/layout/Library/PreferenceLoader/Preferences/WidgetAnimRestore.png" "$LOADER_DIR/" || exit 1
 
 # 4) control
+# 关键：不在 postinst 里 killall SpringBoard。
+# 该命令会在 dpkg 安装阶段强制注销，用户没机会选"稍后注销"。
+# 去掉后 Sileo 会依据包内安装的 tweak dylib 自行在完成页显示
+# "Restart SpringBoard / 重启用户空间" 按钮，注销时机交还用户。
 cp "$ROOT/control" "$STAGE/DEBIAN/control" || exit 1
 printf '\n' >> "$STAGE/DEBIAN/control"
-printf '#!/bin/bash\nkillall -9 SpringBoard 2>/dev/null || true\nexit 0\n' > "$STAGE/DEBIAN/postinst"
 
 # 5) 权限
 chmod -R 755 "$STAGE/var"
 find "$STAGE" -type f -exec chmod 644 {} \;
-chmod 755 "$STAGE/DEBIAN/postinst"
 chmod 755 "$DLIB_DIR/WidgetAnimRestore.dylib"
 BUNDLE_EXEC="$BUNDLE_DIR/WidgetAnimRestorePrefs.bundle/WidgetAnimRestorePrefs"
 if [ -f "$BUNDLE_EXEC" ]; then chmod 755 "$BUNDLE_EXEC"; fi
