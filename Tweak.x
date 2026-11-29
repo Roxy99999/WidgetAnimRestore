@@ -1,22 +1,24 @@
 //
-//  小组件动画恢复 — Tweak.x   (v1.0.9 转场检测修正版)
+//  小组件动画恢复 — Tweak.x   (v1.1.0 启动链对齐版)
 //  iOS 15.4.1 / Dopamine (rootless)
 //
-//  v1.0.8 不生效根因（已从真实 SpringBoard 头文件确认）：
-//  1. v1.0.6 的诊断用 [SBHIconManager sharedInstance] 拿单例，但 SBHIconManager
-//     根本没有这个方法 → 返回 nil → isTransitioning 永远 NO
-//     → 日志里 trans=0 全是假数据，方向被带偏到托管层触摸
-//  2. v1.0.7/v1.0.8 的 warAnimating 绑在 customIconImageViewHitTestingDisabled 上，
-//     该属性只在 widget 堆叠滚动时变化，与"上滑回桌面转场"无关
-//     → 拦截代码在真正点击那一下从未触发 → 开关开/关完全没区别
+//  v1.0.9 日志（war_diag(5)）决定性证据：
+//  - 152 条 DISALLOW orig=(nil)、64 条 ALLOWTAP orig=1
+//    → 系统点击闸门从来没拦过，"强制放行"是白改
+//  - 16 次成功的 widget 启动全部是 AVOCADO requestLaunch → LAUNCH，
+//    没有一次经过 iconTapped；而 8 次失败点击全是只有 TAP iconTapped、无 LAUNCH
+//  - 普通图标(widget=0)则是 iconTapped → LAUNCH 同步紧随
 //
-//  本版修正：
-//  - 从 SBHIconManager 的实例方法里直接保存 self，不再找不存在的单例
-//  - 转场状态用真实实例读 isTransitioning / isTransitioningHomeScreenState
-//  - 直接强制系统的点击闸门 iconShouldAllowTap=YES / reasonToDisallowTapOnIconView=nil
-//    （两个方法均从真实头文件确认存在）
-//  - 保留已验证安全的 hitTest 门控强制 NO
-//  - 静默日志，万一仍不生效可一次定位真正断点
+//  根因：widget 与普通图标的启动链天生不同。
+//    普通图标：iconTapped → launchFromIconView（同一条链）
+//    widget：iconTapped 故意不启动，必须等 widget 托管层发 requestLaunch
+//            → SBHIconManager avocadoHostViewController:requestsLaunchWithAction:
+//            → launchFromIconView
+//  返回桌面动画期间托管层触摸被取消，AVOCADO 链断开 → 只剩 iconTapped 空转。
+//
+//  本版方案：widget 的 iconTapped 之后，若系统没有触发 launch，主动补发一次。
+//  因成功点击从不走 iconTapped（日志证明两者互斥），补发不会与正常启动重复；
+//  再用 warLastLaunch 时间戳做二次去重，彻底防重复启动。
 //
 //  主开关关闭时完全走系统原逻辑。
 //
@@ -28,9 +30,11 @@
 
 static NSString *const kDomain = @"com.roxy.widgetanimrestore";
 static BOOL warEnabled = YES;
+static double warLastLaunch = 0;
 
-// 从 SBHIconManager 实例方法里保存的真实实例（不再用不存在的 sharedInstance）
-static id warIconManager = nil;
+// 缓存最近一次真实成功的 widget 启动参数（vc + action），作为补发兜底
+static id warCachedAvocadoVC = nil;
+static id warCachedLaunchAction = nil;
 
 static void WARReloadPrefs(void) {
     CFPreferencesAppSynchronize((__bridge CFStringRef)kDomain);
@@ -60,26 +64,14 @@ static void WARLog(const char *fmt, ...) {
     fclose(f);
 }
 
-static BOOL WARBool(id obj, SEL sel) {
-    if (!obj || ![obj respondsToSelector:sel]) return NO;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(obj, sel);
-}
-
-static BOOL WARTransitioning(void) {
-    if (!warIconManager) return NO;
-    BOOL a = WARBool(warIconManager, NSSelectorFromString(@"isTransitioning"));
-    BOOL b = WARBool(warIconManager, NSSelectorFromString(@"isTransitioningHomeScreenState"));
-    return a || b;
-}
-
 static BOOL WARIsWidgetView(id view) {
     if (!view) return NO;
-    SEL sel = NSSelectorFromString(@"customIconImageViewController");
+    SEL sel = @selector(customIconImageViewController);
     if (![view respondsToSelector:sel]) return NO;
     return ((id (*)(id, SEL))objc_msgSend)(view, sel) != nil;
 }
 
-// ── SBIconView：保留已验证安全的 hitTest 门控 ─────────────────
+// ── SBIconView：保留已验证安全的 hitTest 门控（让 widget 能收到 tap）───
 %hook SBIconView
 
 - (void)setCustomIconImageViewHitTestingDisabled:(BOOL)disabled {
@@ -97,78 +89,59 @@ static BOOL WARIsWidgetView(id view) {
 
 %end
 
-// ── SBHIconManager：修正转场检测 + 强制打开点击闸门 ───────────
+// ── SBHIconManager：对齐 widget 启动链 ─────────────────────────
 %hook SBHIconManager
 
-- (void)iconTapped:(id)icon {
-    warIconManager = self;   // 保存真实实例，供全局转场检测使用
-    if (warEnabled) {
-        WARLog("TAP iconTapped widget=%d trans=%d home=%d expand=%d collapse=%d",
-               WARIsWidgetView(icon),
-               WARBool(self, NSSelectorFromString(@"isTransitioning")),
-               WARBool(self, NSSelectorFromString(@"isTransitioningHomeScreenState")),
-               WARBool(self, NSSelectorFromString(@"isPerformingExpandTransition")),
-               WARBool(self, NSSelectorFromString(@"isPerformingCancelledCollapseTransition")));
-    }
-    %orig;
-}
-
-// 闸门 1：系统决定是否允许点击 icon。强制 YES，让转场期间也能点。
-- (BOOL)iconShouldAllowTap:(id)icon {
-    if (warEnabled) {
-        BOOL r = %orig;
-        WARLog("ALLOWTAP widget=%d orig=%d -> YES", WARIsWidgetView(icon), r);
-        return YES;
-    }
-    return %orig;
-}
-
-// 闸门 2：系统给出不允许点击的理由。强制 nil（=没有理由=允许）。
-- (id)reasonToDisallowTapOnIconView:(id)view {
-    if (warEnabled) {
-        id r = %orig;
-        WARLog("DISALLOW widget=%d orig=%s -> nil", WARIsWidgetView(view),
-               r ? [[r description] UTF8String] : "(nil)");
-        return nil;
-    }
-    return %orig;
-}
-
+// 记录任何一次真实启动的时间，用于去重
 - (void)launchFromIconView:(id)view withActions:(id)actions {
-    if (warEnabled) WARLog("LAUNCH widget=%d trans=%d", WARIsWidgetView(view), WARTransitioning());
+    warLastLaunch = CFAbsoluteTimeGetCurrent();
+    WARLog("LAUNCH widget=%d", WARIsWidgetView(view));
     %orig;
 }
 
-- (void)iconModel:(id)m launchIcon:(id)i fromLocation:(id)l context:(id)c {
-    if (warEnabled) WARLog("DEEP launchIcon trans=%d", WARTransitioning());
-    %orig;
-}
-
-// widget 托管层直接请求启动的入口，也记录一下
 - (void)avocadoHostViewController:(id)vc requestsLaunchWithAction:(id)action {
-    if (warEnabled) WARLog("AVOCADO requestLaunch trans=%d", WARTransitioning());
+    WARLog("AVOCADO requestLaunch");
+    // 缓存真实成功的启动参数：补发时原样重放最可靠
+    if (vc) warCachedAvocadoVC = vc;
+    if (action) warCachedLaunchAction = action;
+    warLastLaunch = CFAbsoluteTimeGetCurrent();
     %orig;
 }
 
-%end
+- (void)iconTapped:(id)icon {
+    BOOL widget = WARIsWidgetView(icon);
+    WARLog("TAP iconTapped widget=%d", widget);
 
-// ── 托管层：转场期间不取消 widget 触摸（用修正后的转场检测）───
-%hook CHUISAvocadoHostViewController
+    // 先执行系统原逻辑：普通图标在这里就会启动；widget 不会。
+    %orig;
 
-- (void)setAvocadoViewShouldShareTouchesWithHost:(BOOL)enabled {
-    if (warEnabled) {
-        %orig(YES);
-    } else {
-        %orig(enabled);
+    if (warEnabled && widget) {
+        double now = CFAbsoluteTimeGetCurrent();
+        // 若系统刚刚已经启动过（本次点击走了 AVOCADO 链），不重复补发
+        if (now - warLastLaunch > 0.25) {
+            // 方案 1：用 launchActionsForIconView: 生成 actions（普通图标同款）
+            id actions = ((id (*)(id, SEL, id))objc_msgSend)(
+                self, @selector(launchActionsForIconView:), icon);
+            if (actions) {
+                WARLog("RELAUNCH via launchActions (gap=%.3f)", now - warLastLaunch);
+                warLastLaunch = CFAbsoluteTimeGetCurrent();
+                ((void (*)(id, SEL, id, id))objc_msgSend)(
+                    self, @selector(launchFromIconView:withActions:), icon, actions);
+            }
+            // 方案 2：兜底，原样重放最近一次真实成功的 AVOCADO 启动
+            else if (warCachedAvocadoVC && warCachedLaunchAction) {
+                WARLog("RELAUNCH via cached AVOCADO (gap=%.3f)", now - warLastLaunch);
+                warLastLaunch = CFAbsoluteTimeGetCurrent();
+                ((void (*)(id, SEL, id, id))objc_msgSend)(
+                    self, @selector(avocadoHostViewController:requestsLaunchWithAction:),
+                    warCachedAvocadoVC, warCachedLaunchAction);
+            } else {
+                WARLog("RELAUNCH SKIP: no actions and no cache");
+            }
+        } else {
+            WARLog("RELAUNCH SKIP: recent launch (gap=%.3f)", now - warLastLaunch);
+        }
     }
-}
-
-- (id)cancelTouchesForCurrentEventInHostedContent {
-    if (warEnabled && WARTransitioning()) {
-        WARLog("HOST cancelTouches SKIPPED (trans)");
-        return nil;
-    }
-    return %orig;
 }
 
 %end
@@ -181,7 +154,7 @@ static BOOL WARIsWidgetView(id view) {
     FILE *f = fopen("/var/jb/tmp/war_diag.txt", "w");
     if (f) fclose(f);
     warLines = 0;
-    WARLog("=== v1.0.9 fixed transition detection ===");
+    WARLog("=== v1.1.0 launch-chain alignment ===");
 
     WARReloadPrefs();
     CFNotificationCenterAddObserver(
